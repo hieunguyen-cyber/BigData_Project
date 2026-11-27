@@ -7,7 +7,7 @@ PYTHON ?= python3
 KIND_CLUSTER ?= fraudstream-cluster
 NAMESPACE ?= fraudstream
 
-.PHONY: help check-tools cluster platform deploy bootstrap smoke persistence verify integration status test spark-test spark-ml-test spark-optimization-test benchmark train-baseline monitoring dashboard-image scoring-image reproduce destroy batch-submit batch-verify
+.PHONY: help check-tools cluster platform deploy bootstrap smoke persistence verify integration status test spark-test spark-ml-test spark-optimization-test benchmark load-test train-baseline monitoring dashboard-image scoring-image reproduce destroy batch-submit batch-verify
 
 help:
 	@echo "FraudStream W2 reproducibility commands"
@@ -21,6 +21,7 @@ help:
 	@echo "  make spark-ml-test Train and evaluate the Spark MLlib baseline"
 	@echo "  make spark-optimization-test  Run UDF/join/pruning/cache/plan evidence"
 	@echo "  make benchmark      Measure scoring throughput and latency"
+	@echo "  make load-test      Run automated load test (Option 1 & Option 2)"
 	@echo "  make monitoring    Build/load dashboard and deploy dashboard, Prometheus, Grafana"
 	@echo "  make destroy CONFIRM=1  Delete the whole Kind cluster and its local data"
 
@@ -100,6 +101,9 @@ spark-optimization-test:
 
 benchmark:
 	@$(PYTHON) scripts/benchmark_streaming.py --events 1000 --output out/benchmarks/streaming.json
+
+load-test:
+	@$(PYTHON) scripts/run_automated_load_test.py
 
 dashboard-image: check-tools
 	@docker build -t fraudstream-dashboard:dev dashboard
