@@ -7,6 +7,13 @@ from engine import StreamingEngine
 from logistic_model import LogisticModel
 from metrics import KAFKA_LAG
 
+def _safe_json(raw_bytes: bytes):
+ try:
+  val = json.loads(raw_bytes.decode("utf-8"))
+  return val if isinstance(val, dict) else {"__corrupt_payload__": str(val)}
+ except Exception:
+  return {"__corrupt_payload__": raw_bytes.decode("utf-8", errors="replace")}
+
 def main():
  p=argparse.ArgumentParser();p.add_argument("--bootstrap-server",required=True);p.add_argument("--input-topic",default="transactions_raw");p.add_argument("--alert-topic",default="fraud_alerts");p.add_argument("--group-id",default="fraudstream-scoring-v1");p.add_argument("--cassandra-host");p.add_argument("--metrics-port",type=int)
  p.add_argument("--model-path", type=Path, help="Path to an exported Logistic Regression model")
@@ -17,7 +24,7 @@ def main():
   from prometheus_client import start_http_server
   start_http_server(a.metrics_port)
  from kafka import KafkaConsumer,KafkaProducer
- c=KafkaConsumer(a.input_topic,bootstrap_servers=a.bootstrap_server,group_id=a.group_id,auto_offset_reset="latest",value_deserializer=lambda b:json.loads(b.decode())); out=KafkaProducer(bootstrap_servers=a.bootstrap_server,value_serializer=lambda x:json.dumps(x,separators=(",",":")).encode()); session=None
+ c=KafkaConsumer(a.input_topic,bootstrap_servers=a.bootstrap_server,group_id=a.group_id,auto_offset_reset="latest",value_deserializer=_safe_json); out=KafkaProducer(bootstrap_servers=a.bootstrap_server,value_serializer=lambda x:json.dumps(x,separators=(",",":")).encode()); session=None
  if a.cassandra_host:
   from cassandra.cluster import Cluster
   from cassandra_sink import write_decision
@@ -33,7 +40,7 @@ def main():
    r=engine.process(m.value)
    if r["route"]=="scored":
     if session: write_decision(session,r)
-    if r["alert"]:out.send(a.alert_topic,key=m.value["card_id_hash"].encode(),value=r);out.flush()
+    if r["alert"]:out.send(a.alert_topic,key=r["event"]["card_id_hash"].encode(),value=r);out.flush()
    try:
     assigned=c.assignment()
     if assigned:

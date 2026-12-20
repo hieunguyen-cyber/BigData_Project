@@ -11,6 +11,7 @@ Stage E: Write validated cleaned records to Parquet partitioned by event_date,
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -101,10 +102,35 @@ def process_batch(
         cleaned_rows.append(cleaned_ev)
 
     distinct_tx_ids = len({r["transaction_id"] for r in cleaned_rows})
+    dq_counter: Counter[str] = Counter()
+    if parse_invalid_count:
+        dq_counter["DQ-PARSE"] += parse_invalid_count
+    for row in classified:
+        for issue in row.get("issues", []):
+            code = issue.split(":", 1)[0].strip()
+            dq_counter[code] += 1
+
+    norm_rule_counter = Counter(
+        rule for row in classified for rule in row.get("normalization_rules", [])
+    )
+    normalized_records = sum(
+        bool(row.get("normalized_fields") or row.get("normalization_rules"))
+        for row in classified
+    )
+    recovered_dirty_valid = sum(
+        row["classification"] == "valid"
+        and bool(row.get("normalized_fields") or row.get("normalization_rules"))
+        for row in classified
+    )
 
     metrics = {
         "input_records": input_records,
         "parsed_records": len(parsed_events),
+        "normalized_records": normalized_records,
+        "recovered_dirty_valid_records": recovered_dirty_valid,
+        "normalized_fields": dict(Counter(field for row in classified for field in row["normalized_fields"])),
+        "normalization_rules": dict(norm_rule_counter),
+        "dq_rule_counts": dict(dq_counter),
         "parse_invalid": parse_invalid_count,
         "valid_records": len(valid_records),
         "invalid_records": total_invalid,
@@ -115,6 +141,8 @@ def process_batch(
         # that a curated feature set exists merely because cleaned data exists.
         "curated_records": 0,
         "distinct_transaction_ids": distinct_tx_ids,
+        "quarantine_rate": round((total_invalid + len(duplicate_records) + len(late_records)) / input_records, 4) if input_records else 0.0,
+        "dirty_recovery_rate": round(recovered_dirty_valid / normalized_records, 4) if normalized_records else 0.0,
         "classification_reconciliation": (
             input_records == (len(valid_records) + total_invalid + len(duplicate_records) + len(late_records))
         ),

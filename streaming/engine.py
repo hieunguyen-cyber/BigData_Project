@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 import sys
 ROOT=Path(__file__).resolve().parents[1]; sys.path.insert(0,str(ROOT/"data-generator"))
-from schema import parse_event_time, validate_event
+from schema import normalize_event, parse_event_time, validate_event
 from metrics import EVENTS, DECISIONS, LATENCY
 from logistic_model import LogisticModel
 
@@ -24,8 +24,10 @@ class StreamingEngine:
         with LATENCY.time():
          return self._process(event)
     def _process(self,event:dict[str,Any])->dict[str,Any]:
+        raw = event
+        event, _ = normalize_event(raw)
         issues=validate_event(event)
-        if issues: EVENTS.labels("invalid").inc(); return {"route":"invalid","issues":issues,"event":event}
+        if issues: EVENTS.labels("invalid").inc(); return {"route":"invalid","issues":issues,"event":raw}
         if event["transaction_id"] in self.seen: EVENTS.labels("duplicate").inc(); return {"route":"duplicate","issues":["DQ-08"],"event":event}
         self.seen.add(event["transaction_id"]); ts=parse_event_time(event["event_time"])
         if self.max_time and ts < self.max_time-self.watermark: EVENTS.labels("late").inc(); return {"route":"late","issues":["DQ-09"],"event":event}

@@ -283,7 +283,7 @@ T = """<!doctype html>
       font-weight: 700;
       letter-spacing: 0.02em;
     }
-    .badge-ALLOW { background: var(--allow-bg); color: var(--allow); }
+    .badge-APPROVE, .badge-ALLOW { background: var(--allow-bg); color: var(--allow); }
     .badge-REVIEW { background: var(--review-bg); color: var(--review); }
     .badge-BLOCK { background: var(--block-bg); color: var(--block); }
     .risk-cell {
@@ -380,7 +380,7 @@ T = """<!doctype html>
       <div class="dist-header">
         <span>Decision Distribution</span>
         <div class="dist-legend">
-          <span><span class="legend-dot" style="background:var(--allow)"></span>ALLOW</span>
+          <span><span class="legend-dot" style="background:var(--allow)"></span>APPROVE</span>
           <span><span class="legend-dot" style="background:var(--review)"></span>REVIEW</span>
           <span><span class="legend-dot" style="background:var(--block)"></span>BLOCK</span>
         </div>
@@ -394,7 +394,7 @@ T = """<!doctype html>
           <button class="filter-btn active" data-filter="ALL" onclick="setFilter('ALL')">All</button>
           <button class="filter-btn" data-filter="BLOCK" onclick="setFilter('BLOCK')">Block</button>
           <button class="filter-btn" data-filter="REVIEW" onclick="setFilter('REVIEW')">Review</button>
-          <button class="filter-btn" data-filter="ALLOW" onclick="setFilter('ALLOW')">Allow</button>
+          <button class="filter-btn" data-filter="APPROVE" onclick="setFilter('APPROVE')">Approve</button>
         </div>
         <input id="searchInput" class="search-input" type="search" placeholder="Filter by transaction ID or reason..." oninput="renderTable()">
       </div>
@@ -434,11 +434,15 @@ T = """<!doctype html>
       return "var(--allow)";
     }
 
+    function canonicalDecision(row) {
+      return row.decision === "ALLOW" ? "APPROVE" : row.decision;
+    }
+
     function updateSummaryAndDist() {
       const total = allRows.length;
       const blocked = allRows.filter(r => r.decision === "BLOCK").length;
       const review = allRows.filter(r => r.decision === "REVIEW").length;
-      const allow = allRows.filter(r => r.decision === "ALLOW").length;
+      const allow = allRows.filter(r => canonicalDecision(r) === "APPROVE").length;
       const alerts = allRows.filter(r => r.alert || r.decision === "BLOCK" || r.decision === "REVIEW").length;
 
       document.getElementById("kpiTotal").textContent = total;
@@ -465,7 +469,7 @@ T = """<!doctype html>
     function renderTable() {
       const q = document.getElementById("searchInput").value.trim().toLowerCase();
       const filtered = allRows.filter(r => {
-        if (activeFilter !== "ALL" && r.decision !== activeFilter) return false;
+        if (activeFilter !== "ALL" && canonicalDecision(r) !== activeFilter) return false;
         if (!q) return true;
         const tx = ((r.event && r.event.transaction_id) || "").toLowerCase();
         const reasons = (r.trigger_reasons || []).join(" ").toLowerCase();
@@ -480,7 +484,7 @@ T = """<!doctype html>
 
       tbody.innerHTML = filtered.map(r => {
         const txId = esc((r.event && r.event.transaction_id) || "unknown");
-        const decision = esc(r.decision || "ALLOW");
+        const decision = esc(canonicalDecision(r) || "UNKNOWN");
         const score = Number(r.risk_score || 0);
         const pct = Math.max(0, Math.min(100, score * 100));
         const reasons = (r.trigger_reasons || []).length
