@@ -1,0 +1,428 @@
+=====================================================================
+FRAUDSTREAM - LỆNH CHẠY TỪNG THÀNH PHẦN VÀ TOÀN BỘ HỆ THỐNG
+=====================================================================
+Chạy mọi lệnh từ thư mục gốc repo:
+  cd /Users/hieunguyen/.codex/.chatgpt-projects/g-p-6ab9149343408191a6d5dee9265d0579/BigData_Project
+
+Các lệnh này được chuẩn bị sẵn để copy-paste, chưa được chạy tự động.
+Lệnh nào có "(cần JDK 17)" thì phải export JAVA_HOME trong cùng terminal đó.
+
+
+---------------------------------------------------------------------
+0. CHUẨN BỊ (làm một lần)
+---------------------------------------------------------------------
+# Docker Desktop phải đang chạy
+docker info > /dev/null && echo "Docker OK"
+
+# Công cụ cluster
+command -v kind kubectl docker
+
+# Thư viện Python (Python 3.12, khớp README mục 9)
+python3 -m pip install -r requirements.txt
+
+# Java 17 cho Spark (mọi lệnh Spark cần chạy sau lệnh này trong cùng terminal)
+export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
+export PATH=$JAVA_HOME/bin:$PATH
+java -version
+
+
+=====================================================================
+PHẦN A. CHẠY TỪNG THÀNH PHẦN (OFFLINE, KHÔNG CẦN CLUSTER)
+=====================================================================
+
+---------------------------------------------------------------------
+A1. Kiểm thử mã
+---------------------------------------------------------------------
+python3 -m pytest tests -q
+
+---------------------------------------------------------------------
+A2. Simulator: sinh dữ liệu và kiểm tra độ hợp lý
+---------------------------------------------------------------------
+# Sinh dữ liệu normal và các kịch bản gian lận
+python3 data-generator/producer.py --scenario normal         --output out/normal.jsonl
+python3 data-generator/producer.py --scenario card_testing   --output out/card_testing.jsonl
+python3 data-generator/producer.py --scenario velocity_fraud --output out/velocity_fraud.jsonl
+python3 data-generator/producer.py --scenario device_sharing --output out/device_sharing.jsonl
+python3 data-generator/producer.py --scenario high_value_anomaly --output out/high_value_anomaly.jsonl
+
+# Kiểm tra từng file có đúng đặc trưng kịch bản không
+python3 scripts/check_simulator_plausibility.py --file out/normal.jsonl --expect normal
+python3 scripts/check_simulator_plausibility.py --file out/card_testing.jsonl --expect card_testing
+python3 scripts/check_simulator_plausibility.py --file out/velocity_fraud.jsonl --expect velocity_fraud
+python3 scripts/check_simulator_plausibility.py --file out/device_sharing.jsonl --expect device_sharing
+python3 scripts/check_simulator_plausibility.py --file out/high_value_anomaly.jsonl --expect high_value_anomaly
+
+---------------------------------------------------------------------
+A3. Speed layer chạy local (engine, không cần Kafka hay cluster)
+---------------------------------------------------------------------
+# Kỳ vọng: tx_00000103 và tx_00000104 là REVIEW, tx_00000105 và tx_00000106 là BLOCK
+python3 data-generator/producer.py --scenario card_testing --rate 8 --duration 1 --output out/card_testing_small.jsonl
+
+python3 - <<'EOF'
+import json, sys
+sys.path[:0] = ["streaming", "data-generator"]
+from engine import StreamingEngine
+engine = StreamingEngine()
+with open("out/card_testing_small.jsonl", encoding="utf-8") as f:
+    for line in f:
+        r = engine.process(json.loads(line))
+        if r["route"] == "scored" and r["decision"] != "APPROVE":
+            print(r["event"]["transaction_id"], r["decision"], r["trigger_reasons"])
+EOF
+
+---------------------------------------------------------------------
+A4. Batch layer bản Python (batch_job.py)
+---------------------------------------------------------------------
+# Fixture 4 dòng: kỳ vọng 1 valid, 1 invalid, 1 duplicate, 1 late
+# Chạy lại với cùng batch-id sẽ là no-op; đổi batch-id nếu muốn chạy input khác
+python3 spark-batch/batch_job.py --batch-id local_v1 \
+  --input-path tests/fixtures/batch/v1/transactions.jsonl \
+  --output-root out/batch_output \
+  --reference-time 2026-10-04T10:00:00Z
+
+---------------------------------------------------------------------
+A5. Batch layer bản PySpark (spark_job.py)  (cần JDK 17)
+---------------------------------------------------------------------
+# batch-id phải mới mỗi lần chạy, vì output là bất biến
+python3 spark-batch/spark_job.py \
+  --input-path tests/fixtures/batch/v1/transactions.jsonl \
+  --output-root out/spark_batch \
+  --batch-id spark_smoke_$(date +%Y%m%d%H%M%S) \
+  --reference-time 2026-10-04T10:00:00Z
+
+---------------------------------------------------------------------
+A6. Tối ưu Spark: broadcast, sort-merge, cache, pruning, UDF  (cần JDK 17)
+---------------------------------------------------------------------
+python3 spark-batch/optimization_job.py --output out/spark-optimization
+
+---------------------------------------------------------------------
+A7. Huấn luyện mô hình ML
+---------------------------------------------------------------------
+# Baseline scikit-learn
+python3 ml/baseline.py --output out/models/baseline-synthetic-v1.joblib
+
+# Spark MLlib (cần JDK 17)
+python3 ml/spark_mllib_train.py --output out/models/spark-mllib-v1
+
+---------------------------------------------------------------------
+A8. Benchmark bộ chấm điểm streaming
+---------------------------------------------------------------------
+python3 scripts/benchmark_streaming.py --events 1000 --output out/benchmarks/streaming.json
+cat out/benchmarks/streaming.json
+
+---------------------------------------------------------------------
+A9. EDA (tùy chọn, cần tải creditcard.csv về data/raw/ trước)
+---------------------------------------------------------------------
+python3 scripts/eda_ulb.py --data data/raw/creditcard.csv
+# Nếu có IEEE-CIS:
+# python3 scripts/eda_ulb.py --data data/raw/creditcard.csv --ieee-transaction data/raw/ieee/train_transaction.csv
+
+
+=====================================================================
+PHẦN B. CHẠY TỪNG THÀNH PHẦN TRONG KUBERNETES
+=====================================================================
+Yêu cầu: Docker đang chạy. Các lệnh dưới đây dùng cluster Kind tên fraudstream-cluster.
+
+---------------------------------------------------------------------
+B1. Tạo cluster Kind
+---------------------------------------------------------------------
+kind create cluster --config infra/kind/kind-cluster.yaml --wait 5m
+kubectl cluster-info --context kind-fraudstream-cluster
+kubectl get nodes
+
+---------------------------------------------------------------------
+B2. Namespace, quota và preflight
+---------------------------------------------------------------------
+kubectl apply -f infra/platform/00-namespace.yaml
+kubectl apply -f infra/platform/01-resource-quota.yaml
+bash infra/scripts/check_preflight.sh
+
+---------------------------------------------------------------------
+B3. Cassandra (lưu trữ serving)
+---------------------------------------------------------------------
+kubectl apply -f infra/cassandra/cassandra-config.yaml \
+              -f infra/cassandra/cassandra-service.yaml \
+              -f infra/cassandra/cassandra-statefulset.yaml
+kubectl rollout status statefulset/cassandra -n fraudstream --timeout=300s
+
+---------------------------------------------------------------------
+B4. Kafka (ingestion)
+---------------------------------------------------------------------
+kubectl apply -f infra/kafka/kafka.yaml
+kubectl rollout status statefulset/kafka -n fraudstream --timeout=300s
+
+---------------------------------------------------------------------
+B5. HDFS (data lake): NameNode trước, DataNode sau
+---------------------------------------------------------------------
+kubectl apply -f infra/hdfs/hdfs-namenode.yaml
+kubectl rollout status statefulset/hdfs-namenode -n fraudstream --timeout=300s
+kubectl apply -f infra/hdfs/hdfs-datanode.yaml
+kubectl rollout status statefulset/hdfs-datanode -n fraudstream --timeout=300s
+
+kubectl get pods,pvc -n fraudstream -o wide
+
+---------------------------------------------------------------------
+B6. Khởi tạo dữ liệu nền
+---------------------------------------------------------------------
+# 4 topic Kafka: transactions_raw, transactions_invalid, fraud_alerts, fraud_feedback
+bash infra/kafka/bootstrap_topics.sh
+
+# 6 thư mục data lake trên HDFS
+bash infra/hdfs/setup_datalake.sh
+
+# Keyspace fraudstream và các bảng Cassandra
+bash infra/cassandra/smoke_test.sh
+
+---------------------------------------------------------------------
+B7. Smoke test từng dịch vụ
+---------------------------------------------------------------------
+bash infra/hdfs/smoke_test.sh
+python3 infra/kafka/smoke_test.py
+bash infra/cassandra/smoke_test.sh
+
+# Tổng hợp cả hạ tầng
+bash infra/scripts/verify_infra.sh
+
+# Luồng simulator -> Kafka -> HDFS (100 event)
+python3 infra/scripts/integration_smoke.py
+
+---------------------------------------------------------------------
+B8. Kiểm tra bền vững sau khi xóa pod (tùy chọn)
+---------------------------------------------------------------------
+bash infra/cassandra/smoke_test.sh --test-persistence
+python3 infra/kafka/smoke_test.py --test-persistence
+bash infra/hdfs/smoke_test.sh --test-persistence
+
+---------------------------------------------------------------------
+B9. Batch layer trên cluster (ghi kết quả lên HDFS)
+---------------------------------------------------------------------
+# Fixture v1 (batch-id mặc định batch_fixture_v1)
+python3 scripts/submit_batch.py --batch-id batch_fixture_v1
+
+# Kiểm tra manifest, checksum, partition, metric, bất biến
+python3 scripts/verify_batch.py --batch-id batch_fixture_v1
+
+# Xem cấu trúc cleaned trên HDFS
+kubectl exec -n fraudstream hdfs-namenode-0 -- hdfs dfs -ls -R /fraud-data/cleaned
+
+Lưu ý: submit_batch.py đặt raw ở ingest_date=2026-10-04 và verify_batch.py đọc đúng đường dẫn đó.
+Muốn chạy batch mới, đổi --batch-id và cần sửa lại verify_batch.py nếu dùng fixture khác.
+
+---------------------------------------------------------------------
+B10. Speed layer trong cluster (worker chấm điểm + ghi Cassandra)
+---------------------------------------------------------------------
+# Build image scoring và nạp vào Kind
+docker build -t fraudstream-scoring:dev -f streaming/Dockerfile .
+kind load docker-image fraudstream-scoring:dev --name fraudstream-cluster
+
+# Deploy worker
+kubectl apply -f infra/streaming/streaming-worker.yaml
+kubectl rollout status deployment/fraudstream-scoring -n fraudstream --timeout=180s
+
+# Xem log quyết định (để terminal này mở, Ctrl+C để thoát)
+kubectl logs -n fraudstream deployment/fraudstream-scoring -f
+
+---------------------------------------------------------------------
+B11. Dashboard (serving UI)
+---------------------------------------------------------------------
+docker build -t fraudstream-dashboard:dev dashboard
+kind load docker-image fraudstream-dashboard:dev --name fraudstream-cluster
+kubectl apply -f infra/dashboard/dashboard.yaml
+kubectl rollout status deployment/fraudstream-dashboard -n fraudstream --timeout=180s
+
+---------------------------------------------------------------------
+B12. Monitoring: kube-state-metrics, Prometheus, Grafana
+---------------------------------------------------------------------
+kubectl apply -f infra/monitoring/kube-state-metrics.yaml
+kubectl apply -f infra/monitoring/prometheus.yaml
+kubectl apply -f infra/monitoring/grafana.yaml
+kubectl rollout status deployment/kube-state-metrics -n fraudstream --timeout=180s
+kubectl rollout status deployment/prometheus -n fraudstream --timeout=180s
+kubectl rollout status deployment/grafana -n fraudstream --timeout=180s
+
+---------------------------------------------------------------------
+B13. Mở cổng ra máy host (mỗi lệnh một terminal riêng, để chạy liên tục)
+---------------------------------------------------------------------
+# Terminal 1: dashboard -> http://localhost:8080
+kubectl -n fraudstream port-forward svc/fraudstream-dashboard 8080:8080
+
+# Terminal 2: Prometheus -> http://localhost:9090/targets
+kubectl -n fraudstream port-forward svc/prometheus 9090:9090
+
+# Terminal 3: Grafana -> http://localhost:3000
+kubectl -n fraudstream port-forward svc/grafana 3000:3000
+
+# Terminal 4: Kafka EXTERNAL -> localhost:19092 (dùng để producer và Spark streaming ở máy host)
+kubectl -n fraudstream port-forward svc/kafka 19092:9094
+
+---------------------------------------------------------------------
+B14. Bơm dữ liệu vào Kafka từ máy host (cần B13 terminal 4)
+---------------------------------------------------------------------
+# Kịch bản velocity: 100 giao dịch normal + 8 giao dịch cùng thẻ
+python3 data-generator/producer.py --scenario velocity_fraud --rate 8 --duration 1 \
+  --seed 42 --bootstrap-server localhost:19092 --topic transactions_raw \
+  --output out/demo_velocity.jsonl
+
+Lưu ý: transaction_id sinh theo số thứ tự, không đổi theo lần chạy.
+Nếu worker vẫn đang chạy và đã xử lý các id này, lần chạy sau sẽ bị coi là duplicate.
+Trước khi demo lại, xem mục D1.
+
+---------------------------------------------------------------------
+B15. Speed layer bằng Spark Structured Streaming (tùy chọn, cần JDK 17)
+---------------------------------------------------------------------
+# Yêu cầu: B13 terminal 4 đang chạy (localhost:19092)
+# Job đọc từ offset "latest", nên khởi động job TRƯỚC, rồi mới chạy B14
+mkdir -p out/speed_ckpt out/speed_scored
+
+spark-submit --packages org.apache.spark:spark-sql-kafka-0-10_2.13:4.0.1 \
+  streaming/spark_structured_job.py \
+  --bootstrap-server localhost:19092 \
+  --input-topic transactions_raw \
+  --alert-topic fraud_alerts \
+  --checkpoint-path out/speed_ckpt \
+  --output-path out/speed_scored \
+  --trigger-seconds 10
+
+# Kiểm tra output sau khi có dữ liệu
+ls -R out/speed_scored | head -30
+
+
+=====================================================================
+PHẦN C. CHẠY TOÀN BỘ HỆ THỐNG (THEO THỨ TỰ, TỪ ĐẦU)
+=====================================================================
+Thứ tự bắt buộc. Mỗi bước phải PASS trước khi sang bước tiếp theo.
+
+  [1]  Chuẩn bị (mục 0)
+  [2]  Kiểm thử mã                        -> A1
+  [3]  Sinh dữ liệu và kiểm tra           -> A2
+  [4]  Speed local (engine)               -> A3
+  [5]  Batch Python                       -> A4
+  [6]  Batch PySpark                      -> A5   (JDK 17)
+  [7]  Tối ưu Spark                       -> A6   (JDK 17)
+  [8]  Huấn luyện ML                      -> A7   (MLlib cần JDK 17)
+  [9]  Benchmark                          -> A8
+  [10] Kind cluster                       -> B1
+  [11] Namespace, quota, preflight        -> B2
+  [12] Cassandra                          -> B3
+  [13] Kafka                              -> B4
+  [14] HDFS                               -> B5
+  [15] Topic, data lake, schema Cassandra -> B6
+  [16] Smoke test và verify hạ tầng       -> B7
+  [17] Batch trên cluster                 -> B9
+  [18] Speed layer trong cluster          -> B10
+  [19] Dashboard                          -> B11
+  [20] Monitoring                         -> B12
+  [21] Port-forward                       -> B13 (4 terminal, để chạy liên tục)
+  [22] Bơm dữ liệu                        -> B14
+  [23] Kiểm tra kết quả                   -> PHẦN D
+  [24] (Tùy chọn) Speed bằng Spark        -> B15 (JDK 17, khởi động trước B14)
+
+Cách tắt tương đương bằng Makefile (chỉ dùng khi đã hiểu từng bước):
+  make reproduce      # tương đương B1-B8 (hạ tầng + verify + integration; không có batch, scoring, dashboard)
+  make monitoring     # build và deploy dashboard, scoring, Prometheus, Grafana
+  make persistence    # kiểm tra bền vững (B8)
+  make help           # danh sách đầy đủ
+
+
+=====================================================================
+PHẦN D. KIỂM TRA KẾT QUẢ
+=====================================================================
+
+---------------------------------------------------------------------
+D1. Trạng thái tổng quát
+---------------------------------------------------------------------
+make status
+kubectl get pods,pvc -n fraudstream -o wide
+
+---------------------------------------------------------------------
+D2. Quyết định trong Cassandra (dashboard_recent_decision)
+---------------------------------------------------------------------
+kubectl -n fraudstream exec cassandra-0 -- cqlsh -e \
+  "SELECT transaction_id, decision, risk_score FROM fraudstream.dashboard_recent_decision WHERE feed='recent' LIMIT 10;"
+
+# Đếm alert theo thẻ (thay card hash nếu cần)
+kubectl -n fraudstream exec cassandra-0 -- cqlsh -e \
+  "SELECT count(*) FROM fraudstream.fraud_alert;"
+
+---------------------------------------------------------------------
+D3. Alert trên Kafka
+---------------------------------------------------------------------
+kubectl -n fraudstream exec kafka-0 -- /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server kafka.fraudstream.svc.cluster.local:9092 \
+  --topic fraud_alerts --from-beginning --max-messages 5
+
+---------------------------------------------------------------------
+D4. Offset và lag của consumer group
+---------------------------------------------------------------------
+kubectl -n fraudstream exec kafka-0 -- /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server kafka.fraudstream.svc.cluster.local:9092 \
+  --describe --group fraudstream-scoring-v1
+
+---------------------------------------------------------------------
+D5. Metric và giao diện
+---------------------------------------------------------------------
+# Sau B13: mở trình duyệt
+#   Dashboard:  http://localhost:8080
+#   Dashboard API: http://localhost:8080/api/summary
+#   Prometheus targets: http://localhost:9090/targets  (fraudstream-dashboard, fraudstream-scoring, kube-state-metrics phải UP)
+#   Grafana:    http://localhost:3000/d/fraudstream-overview/fraudstream-overview
+
+curl -s http://localhost:8080/api/summary
+curl -s http://localhost:8080/healthz
+
+---------------------------------------------------------------------
+D6. Kiểm tra batch đã commit
+---------------------------------------------------------------------
+kubectl exec -n fraudstream hdfs-namenode-0 -- hdfs dfs -cat \
+  /fraud-data/manifests/batch_id=batch_fixture_v1/run_manifest.json
+
+
+=====================================================================
+PHẦN E. RESET VÀ DỌN DẸP
+=====================================================================
+
+---------------------------------------------------------------------
+E1. Xóa trạng thái trong RAM của worker trước khi demo lại
+---------------------------------------------------------------------
+# Worker giữ seen, cửa sổ velocity, device trong RAM.
+# Restart để chấm lại từ đầu, tránh bị coi là duplicate.
+kubectl -n fraudstream rollout restart deployment/fraudstream-scoring
+kubectl -n fraudstream rollout status deployment/fraudstream-scoring --timeout=180s
+
+---------------------------------------------------------------------
+E2. Reset consumer group (để worker đọc lại từ latest)
+---------------------------------------------------------------------
+# Chỉ làm khi worker đã dừng, nếu không sẽ lỗi
+kubectl -n fraudstream scale deployment/fraudstream-scoring --replicas=0
+kubectl -n fraudstream exec kafka-0 -- /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server kafka.fraudstream.svc.cluster.local:9092 \
+  --group fraudstream-scoring-v1 --topic transactions_raw \
+  --reset-offsets --to-latest --execute
+kubectl -n fraudstream scale deployment/fraudstream-scoring --replicas=1
+
+---------------------------------------------------------------------
+E3. Xóa output local
+---------------------------------------------------------------------
+rm -rf out/spark_batch out/speed_ckpt out/speed_scored
+# Xóa toàn bộ out/ nếu muốn làm sạch hoàn toàn:
+# rm -rf out/
+
+---------------------------------------------------------------------
+E4. Dừng và xóa cluster (MẤT toàn bộ dữ liệu local)
+---------------------------------------------------------------------
+make destroy CONFIRM=1
+# hoặc:
+# kind delete cluster --name fraudstream-cluster
+
+
+=====================================================================
+PHẦN F. LƯU Ý QUAN TRỌNG
+=====================================================================
+1. batch-id là bất biến. Chạy lại cùng batch-id với input khác sẽ bị từ chối.
+2. Producer chạy lại với cùng seed sẽ sinh cùng transaction_id. Nếu worker còn sống, các event đó bị coi là duplicate. Chạy E1 trước khi demo lại.
+3. Worker đọc từ offset đã commit của group fraudstream-scoring-v1. Nếu group đã có offset cũ, worker sẽ tiếp tục từ đó, không từ latest. Dùng E2 để reset.
+4. Host kết nối Kafka qua localhost:19092 chỉ khi B13 terminal 4 đang chạy.
+5. Spark cần JDK 17. JDK 25 (mặc định trên máy) không được Spark 4.0.1 hỗ trợ.
+6. Bảng dashboard_recent_decision không tự giới hạn kích thước. Xem báo cáo về speed layer.
+7. Các feature batch và speed đang lệch nhau (tx_count_5m, failed_tx_count_10m, unique_cards_per_device_1h). Xem báo cáo về feature_v1.
+8. File này chưa được commit vào git.
