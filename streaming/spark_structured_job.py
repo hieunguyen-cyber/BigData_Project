@@ -15,18 +15,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "streaming"), str(ROOT / "data-generator")]
 from engine import StreamingEngine  # noqa: E402
+from logistic_model import LogisticModel  # noqa: E402
 from metrics import SPARK_BATCH_DURATION, SPARK_INPUT_RATE, SPARK_PROCESSED_RATE, SPARK_STATE_ROWS  # noqa: E402
 
 
 def run(bootstrap_server: str, input_topic: str, alert_topic: str, checkpoint_path: str,
-        output_path: str, trigger_seconds: int) -> None:
+        output_path: str, trigger_seconds: int, model_path: str | None = None) -> None:
     from pyspark.sql import SparkSession
     from pyspark.sql.functions import col, from_json, to_json, struct, to_timestamp
     from pyspark.sql.types import DoubleType, StringType, StructField, StructType
     from pyspark.sql.streaming import StreamingQueryListener
 
+    model = LogisticModel(Path(model_path)) if model_path else None
+    engine = StreamingEngine(model=model)
     spark = SparkSession.builder.appName("fraudstream-structured-streaming").getOrCreate()
-    engine = StreamingEngine()
     fields=["transaction_id","event_time","customer_id","card_id_hash","merchant_id","currency","channel","device_id_hash","ip_hash","country","transaction_status"]
     event_schema=StructType([StructField(name,StringType(),True) for name in fields[:5]]+[StructField("amount",DoubleType(),True)]+[StructField(name,StringType(),True) for name in fields[5:]])
 
@@ -84,6 +86,7 @@ def main() -> None:
     parser.add_argument("--checkpoint-path", default="hdfs:///fraud-data/checkpoints/fraudstream-speed-v1")
     parser.add_argument("--output-path", default="hdfs:///fraud-data/scored")
     parser.add_argument("--trigger-seconds", type=int, default=10)
+    parser.add_argument("--model-path", help="Path to an exported Logistic Regression model")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.dry_run:

@@ -3,8 +3,9 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
-def write_decision(session, result: dict, model_version: str = "rules-v1") -> None:
+def write_decision(session, result: dict, model_version: str | None = None) -> None:
     e=result["event"]
+    model_version = model_version or result.get("model_version", "rules-v1")
     session.execute("""INSERT INTO fraudstream.transaction_risk
     (card_id_hash,event_time,transaction_id,customer_id,merchant_id,amount,currency,channel,device_id_hash,ip_hash,country,transaction_status,risk_score,decision,trigger_reasons,model_version,created_at)
     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,toTimestamp(now()))""",

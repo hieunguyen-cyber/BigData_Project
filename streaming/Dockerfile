@@ -6,4 +6,4 @@ WORKDIR /app
 RUN pip install --no-cache-dir kafka-python==2.0.2 cassandra-driver==3.29.2 prometheus-client==0.21.1
 COPY streaming/ ./streaming/
 COPY data-generator/ ./data-generator/
-CMD ["python", "streaming/stream_job.py", "--bootstrap-server", "kafka:9092", "--cassandra-host", "cassandra-client", "--metrics-port", "8000"]
+CMD ["python", "streaming/stream_job.py", "--bootstrap-server", "kafka:9092", "--cassandra-host", "cassandra-client", "--metrics-port", "8000", "--model-path", "streaming/models/logistic-synthetic-v2.json"]

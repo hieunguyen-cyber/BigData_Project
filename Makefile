@@ -89,7 +89,7 @@ spark-test:
 	echo "PASS: PySpark batch wrote Parquet output."
 
 train-baseline:
-	@$(PYTHON) ml/baseline.py --output out/models/baseline-synthetic-v1.joblib
+	@$(PYTHON) ml/baseline.py --serving-output streaming/models/logistic-synthetic-v2.json
 
 spark-ml-test:
 	@test -n "$$JAVA_HOME" || { echo "ERROR: Set JAVA_HOME to JDK 17+ before running Spark."; exit 1; }

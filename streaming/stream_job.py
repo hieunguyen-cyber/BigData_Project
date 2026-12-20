@@ -4,15 +4,20 @@ import argparse, json, sys, time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/"streaming"))
 from engine import StreamingEngine
+from logistic_model import LogisticModel
 from metrics import KAFKA_LAG
 
 def main():
- p=argparse.ArgumentParser();p.add_argument("--bootstrap-server",required=True);p.add_argument("--input-topic",default="transactions_raw");p.add_argument("--alert-topic",default="fraud_alerts");p.add_argument("--group-id",default="fraudstream-scoring-v1");p.add_argument("--cassandra-host");p.add_argument("--metrics-port",type=int);a=p.parse_args()
+ p=argparse.ArgumentParser();p.add_argument("--bootstrap-server",required=True);p.add_argument("--input-topic",default="transactions_raw");p.add_argument("--alert-topic",default="fraud_alerts");p.add_argument("--group-id",default="fraudstream-scoring-v1");p.add_argument("--cassandra-host");p.add_argument("--metrics-port",type=int)
+ p.add_argument("--model-path", type=Path, help="Path to an exported Logistic Regression model")
+ a=p.parse_args()
+ model = LogisticModel(a.model_path) if a.model_path else None
+ engine = StreamingEngine(model=model)
  if a.metrics_port:
   from prometheus_client import start_http_server
   start_http_server(a.metrics_port)
  from kafka import KafkaConsumer,KafkaProducer
- c=KafkaConsumer(a.input_topic,bootstrap_servers=a.bootstrap_server,group_id=a.group_id,auto_offset_reset="latest",value_deserializer=lambda b:json.loads(b.decode())); out=KafkaProducer(bootstrap_servers=a.bootstrap_server,value_serializer=lambda x:json.dumps(x,separators=(",",":")).encode()); engine=StreamingEngine(); session=None
+ c=KafkaConsumer(a.input_topic,bootstrap_servers=a.bootstrap_server,group_id=a.group_id,auto_offset_reset="latest",value_deserializer=lambda b:json.loads(b.decode())); out=KafkaProducer(bootstrap_servers=a.bootstrap_server,value_serializer=lambda x:json.dumps(x,separators=(",",":")).encode()); session=None
  if a.cassandra_host:
   from cassandra.cluster import Cluster
   from cassandra_sink import write_decision

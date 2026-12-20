@@ -16,7 +16,7 @@ spec:
           image: fraudstream-scoring:dev
           imagePullPolicy: IfNotPresent
           command: ["python", "streaming/stream_job.py"]
-          args: ["--bootstrap-server", "kafka:9092", "--cassandra-host", "cassandra-client", "--metrics-port", "8000"]
+          args: ["--bootstrap-server", "kafka:9092", "--cassandra-host", "cassandra-client", "--metrics-port", "8000", "--model-path", "streaming/models/logistic-synthetic-v2.json"]
           ports: [{containerPort: 8000}]
           resources:
             requests: {cpu: 100m, memory: 128Mi}
